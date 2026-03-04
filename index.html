@@ -7,6 +7,7 @@
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
   <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@300;400;500;600&family=DM+Mono:wght@400;500&display=swap" rel="stylesheet" />
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -19,16 +20,19 @@
 <body>
 <div id="root"></div>
 
-<!-- ============================================================
-     🔑 PASTE YOUR ANTHROPIC API KEY BELOW (between the quotes)
-     Get one at: https://console.anthropic.com/
-     ============================================================ -->
 <script>
   window.ANTHROPIC_API_KEY = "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";
+  window.SUPABASE_URL = "https://dijvrlsiserwwnadrduk.supabase.co";
+  window.SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6ImRpanZybHNpc2Vyd3duYWRyZHVrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3NzI1ODU5MTksImV4cCI6MjA4ODE2MTkxOX0.5TP7wGp7gZsLHInDWMHKYzSmoaphx_AOhr5bdJzf3rU";
+  if (!localStorage.getItem("macrolens_user_id")) {
+    localStorage.setItem("macrolens_user_id", "user_" + Math.random().toString(36).substr(2, 16));
+  }
+  window.USER_ID = localStorage.getItem("macrolens_user_id");
 </script>
 
 <script type="text/babel">
 const { useState, useEffect, useRef } = React;
+const supabase = window.supabase.createClient(window.SUPABASE_URL, window.SUPABASE_ANON_KEY);
 
 const DEFAULT_GOALS = { calories: 2000, protein: 150, carbs: 200, fat: 65 };
 const COLORS = {
@@ -37,18 +41,31 @@ const COLORS = {
   carbs: "#60a5fa", fat: "#facc15", text: "#f0f0f0", muted: "#888",
 };
 
-// LocalStorage helpers
-const storage = {
-  get: (key) => { try { const v = localStorage.getItem(key); return v ? JSON.parse(v) : null; } catch { return null; } },
-  set: (key, value) => { try { localStorage.setItem(key, JSON.stringify(value)); } catch {} },
-  list: (prefix) => { try { return Object.keys(localStorage).filter(k => k.startsWith(prefix)); } catch { return []; } },
-};
-
 function getTodayKey() { return "day:" + new Date().toISOString().split("T")[0]; }
 function getDateLabel(key) {
   const d = key.replace("day:", "");
   return new Date(d + "T12:00:00").toLocaleDateString("en-US", { month: "short", day: "numeric" });
 }
+
+const db = {
+  async get(key) {
+    try {
+      const { data } = await supabase.from("user_data").select("data_value").eq("user_id", window.USER_ID).eq("data_key", key).single();
+      return data ? data.data_value : null;
+    } catch { return null; }
+  },
+  async set(key, value) {
+    try {
+      await supabase.from("user_data").upsert({ user_id: window.USER_ID, data_key: key, data_value: value, updated_at: new Date().toISOString() }, { onConflict: "user_id,data_key" });
+    } catch {}
+  },
+  async list(prefix) {
+    try {
+      const { data } = await supabase.from("user_data").select("data_key").eq("user_id", window.USER_ID).like("data_key", prefix + "%");
+      return data ? data.map(r => r.data_key) : [];
+    } catch { return []; }
+  }
+};
 
 function MacroBar({ label, value, goal, color }) {
   const pct = Math.min(100, Math.round((value / goal) * 100));
@@ -68,7 +85,7 @@ function MacroBar({ label, value, goal, color }) {
 function FoodCard({ item, onDelete }) {
   return (
     <div style={{ background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 12, padding: "12px 16px", marginBottom: 8, display: "flex", alignItems: "flex-start", gap: 12 }}>
-      {item.imageUrl && <img src={item.imageUrl} alt="food" style={{ width: 56, height: 56, objectFit: "cover", borderRadius: 8, flexShrink: 0 }} />}
+      {item.imageUrl && <img src={item.imageUrl} alt="food" style={{ width: 56, height: 56, objectFit: "cover", borderRadius: 8, flexShrink: 0 }} onError={e => e.target.style.display='none'} />}
       <div style={{ flex: 1, minWidth: 0 }}>
         <div style={{ color: COLORS.text, fontSize: 13, fontWeight: 600, marginBottom: 4, lineHeight: 1.3 }}>{item.description}</div>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
@@ -90,35 +107,44 @@ function App() {
   const [todayLog, setTodayLog] = useState([]);
   const [history, setHistory] = useState({});
   const [loading, setLoading] = useState(false);
+  const [syncing, setSyncing] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
   const [error, setError] = useState("");
   const [view, setView] = useState("today");
   const [dragging, setDragging] = useState(false);
   const [editGoals, setEditGoals] = useState(null);
   const [summary, setSummary] = useState(null);
-  const [apiKeyMissing, setApiKeyMissing] = useState(false);
   const fileRef = useRef();
   const todayKey = getTodayKey();
+  const isFirstLoad = useRef(true);
 
   useEffect(() => {
-    if (!window.ANTHROPIC_API_KEY || window.ANTHROPIC_API_KEY.includes("YOUR_API_KEY")) {
-      setApiKeyMissing(true);
-    }
-    const savedGoals = storage.get("goals");
-    if (savedGoals) setGoals(savedGoals);
-    const savedToday = storage.get(todayKey);
-    if (savedToday) setTodayLog(savedToday);
-    const keys = storage.list("day:");
-    const hist = {};
-    keys.forEach(k => {
-      if (k === todayKey) return;
-      const d = storage.get(k);
-      if (d) hist[k] = d;
-    });
-    setHistory(hist);
+    (async () => {
+      setInitialLoading(true);
+      try {
+        const [savedGoals, savedToday, allKeys] = await Promise.all([
+          db.get("goals"),
+          db.get(todayKey),
+          db.list("day:")
+        ]);
+        if (savedGoals) setGoals(savedGoals);
+        if (savedToday) setTodayLog(savedToday);
+        const hist = {};
+        await Promise.all(allKeys.filter(k => k !== todayKey).map(async k => {
+          const d = await db.get(k);
+          if (d) hist[k] = d;
+        }));
+        setHistory(hist);
+      } catch {}
+      setInitialLoading(false);
+      isFirstLoad.current = false;
+    })();
   }, []);
 
   useEffect(() => {
-    if (todayLog.length > 0) storage.set(todayKey, todayLog);
+    if (isFirstLoad.current || initialLoading) return;
+    setSyncing(true);
+    db.set(todayKey, todayLog).finally(() => setSyncing(false));
   }, [todayLog]);
 
   const totals = todayLog.reduce((acc, item) => ({
@@ -129,65 +155,54 @@ function App() {
   }), { calories: 0, protein: 0, carbs: 0, fat: 0 });
 
   async function analyzeImage(file) {
-    if (apiKeyMissing) { setError("⚠️ Please add your Anthropic API key to index.html first."); return; }
     setLoading(true); setError(""); setSummary(null);
     try {
       const base64 = await new Promise((res, rej) => {
-        const r = new FileReader();
-        r.onload = () => res(r.result.split(",")[1]);
-        r.onerror = rej;
-        r.readAsDataURL(file);
+        const r = new FileReader(); r.onload = () => res(r.result.split(",")[1]); r.onerror = rej; r.readAsDataURL(file);
       });
       const objectUrl = URL.createObjectURL(file);
-      const mediaType = file.type || "image/jpeg";
       const response = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-api-key": window.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "anthropic-dangerous-client-side-api-key-warning": "true" },
         body: JSON.stringify({
-          model: "claude-sonnet-4-20250514",
-          max_tokens: 1000,
+          model: "claude-sonnet-4-20250514", max_tokens: 1000,
           system: `You are a nutrition expert. Analyze food images and estimate nutritional content. Always respond with ONLY valid JSON in this exact format, no other text: {"description":"Brief description of the food and estimated portion","calories":<number>,"protein":<number in grams>,"carbs":<number in grams>,"fat":<number in grams>,"confidence":"low|medium|high","notes":"brief note about the estimate"}`,
           messages: [{ role: "user", content: [
-            { type: "image", source: { type: "base64", media_type: mediaType, data: base64 } },
+            { type: "image", source: { type: "base64", media_type: file.type || "image/jpeg", data: base64 } },
             { type: "text", text: "Estimate the calories and macros for this food. Be specific about portion size assumptions." }
           ]}]
         })
       });
       const data = await response.json();
       if (data.error) throw new Error(data.error.message);
-      const text = data.content?.map(b => b.text || "").join("") || "";
-      const parsed = JSON.parse(text.replace(/```json|```/g, "").trim());
-      const entry = {
-        id: Date.now(), imageUrl: objectUrl,
-        description: parsed.description,
+      const parsed = JSON.parse(data.content.map(b => b.text||"").join("").replace(/```json|```/g,"").trim());
+      setTodayLog(prev => [...prev, {
+        id: Date.now(), imageUrl: objectUrl, description: parsed.description,
         calories: Math.round(parsed.calories), protein: Math.round(parsed.protein),
         carbs: Math.round(parsed.carbs), fat: Math.round(parsed.fat),
         confidence: parsed.confidence, notes: parsed.notes,
         time: new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit" }),
-      };
-      setTodayLog(prev => [...prev, entry]);
-    } catch (e) {
-      setError("Could not analyze image: " + (e.message || "Please try again."));
-    } finally { setLoading(false); }
+      }]);
+    } catch (e) { setError("Could not analyze: " + (e.message || "Try again.")); }
+    finally { setLoading(false); }
   }
 
-  function handleFiles(files) {
-    const file = files[0];
-    if (file && file.type.startsWith("image/")) analyzeImage(file);
-  }
-
+  function handleFiles(files) { const f = files[0]; if (f && f.type.startsWith("image/")) analyzeImage(f); }
   function deleteEntry(id) { setTodayLog(prev => prev.filter(e => e.id !== id)); }
 
+  async function saveGoals(newGoals) {
+    setGoals(newGoals); setEditGoals(null);
+    await db.set("goals", newGoals);
+  }
+
   async function generateDaySummary() {
-    if (apiKeyMissing) { setError("⚠️ Please add your Anthropic API key to index.html first."); return; }
     setLoading(true); setSummary(null);
     try {
       const response = await fetch("https://api.anthropic.com/v1/messages", {
         method: "POST",
         headers: { "Content-Type": "application/json", "x-api-key": window.ANTHROPIC_API_KEY, "anthropic-version": "2023-06-01", "anthropic-dangerous-client-side-api-key-warning": "true" },
-        body: JSON.stringify({
-          model: "claude-sonnet-4-20250514", max_tokens: 1000,
-          messages: [{ role: "user", content: `My daily goals: ${goals.calories} kcal, ${goals.protein}g protein, ${goals.carbs}g carbs, ${goals.fat}g fat. Today I consumed: ${totals.calories} kcal, ${totals.protein}g protein, ${totals.carbs}g carbs, ${totals.fat}g fat. Foods: ${todayLog.map(e => e.description).join("; ")}. Give me a brief friendly 3-4 sentence end-of-day summary: how I did vs goals, what was good, what to adjust tomorrow.` }]
+        body: JSON.stringify({ model: "claude-sonnet-4-20250514", max_tokens: 1000,
+          messages: [{ role: "user", content: `My daily goals: ${goals.calories} kcal, ${goals.protein}g protein, ${goals.carbs}g carbs, ${goals.fat}g fat. Today: ${totals.calories} kcal, ${totals.protein}g protein, ${totals.carbs}g carbs, ${totals.fat}g fat. Foods: ${todayLog.map(e=>e.description).join("; ")}. Give me a brief friendly 3-4 sentence end-of-day summary.` }]
         })
       });
       const data = await response.json();
@@ -197,74 +212,70 @@ function App() {
   }
 
   const historyDays = Object.entries(history);
-  function computeAverages() {
-    if (historyDays.length === 0) return null;
-    const arr = historyDays.map(([, log]) => log.reduce((a, i) => ({ calories: a.calories + i.calories, protein: a.protein + i.protein, carbs: a.carbs + i.carbs, fat: a.fat + i.fat }), { calories: 0, protein: 0, carbs: 0, fat: 0 }));
+  const averages = historyDays.length === 0 ? null : (() => {
+    const arr = historyDays.map(([,log]) => log.reduce((a,i)=>({calories:a.calories+i.calories,protein:a.protein+i.protein,carbs:a.carbs+i.carbs,fat:a.fat+i.fat}),{calories:0,protein:0,carbs:0,fat:0}));
     const n = arr.length;
-    return { calories: Math.round(arr.reduce((s,d)=>s+d.calories,0)/n), protein: Math.round(arr.reduce((s,d)=>s+d.protein,0)/n), carbs: Math.round(arr.reduce((s,d)=>s+d.carbs,0)/n), fat: Math.round(arr.reduce((s,d)=>s+d.fat,0)/n) };
-  }
-  const averages = computeAverages();
+    return { calories:Math.round(arr.reduce((s,d)=>s+d.calories,0)/n), protein:Math.round(arr.reduce((s,d)=>s+d.protein,0)/n), carbs:Math.round(arr.reduce((s,d)=>s+d.carbs,0)/n), fat:Math.round(arr.reduce((s,d)=>s+d.fat,0)/n) };
+  })();
   const calPct = Math.min(100, Math.round((totals.calories / goals.calories) * 100));
+  const tabStyle = v => ({ flex:1, background: view===v ? COLORS.accent:"none", color: view===v?"#000":COLORS.muted, border:"none", cursor:"pointer", padding:"8px 0", borderRadius:8, fontSize:13, fontFamily:"'DM Sans',sans-serif", fontWeight:500, transition:"all 0.2s" });
 
-  const tabStyle = (v) => ({
-    flex: 1, background: view === v ? COLORS.accent : "none", color: view === v ? "#000" : COLORS.muted,
-    border: "none", cursor: "pointer", padding: "8px 0", borderRadius: 8,
-    fontSize: 13, fontFamily: "'DM Sans', sans-serif", fontWeight: 500, transition: "all 0.2s"
-  });
+  if (initialLoading) return (
+    <div style={{ minHeight:"100vh", background:COLORS.bg, display:"flex", flexDirection:"column", alignItems:"center", justifyContent:"center", gap:16 }}>
+      <div style={{ fontSize:32 }}>🥗</div>
+      <div style={{ color:COLORS.accent, fontFamily:"DM Mono", fontSize:14 }}>syncing your data…</div>
+    </div>
+  );
 
   return (
-    <div style={{ minHeight: "100vh", background: COLORS.bg, color: COLORS.text, fontFamily: "'DM Sans', sans-serif", display: "flex", flexDirection: "column", alignItems: "center", padding: "24px 16px" }}>
+    <div style={{ minHeight:"100vh", background:COLORS.bg, color:COLORS.text, fontFamily:"'DM Sans',sans-serif", display:"flex", flexDirection:"column", alignItems:"center", padding:"24px 16px" }}>
       <style>{`
-        input[type=number] { background: ${COLORS.card}; border: 1px solid ${COLORS.border}; color: ${COLORS.text}; border-radius: 8px; padding: 8px 12px; font-size: 14px; font-family: 'DM Mono', monospace; width: 100%; outline: none; }
-        input[type=number]:focus { border-color: ${COLORS.accent}; }
-        .upload-zone { border: 2px dashed ${COLORS.border}; border-radius: 16px; padding: 32px; text-align: center; cursor: pointer; transition: all 0.2s; background: ${COLORS.surface}; }
-        .upload-zone:hover, .upload-zone.drag { border-color: ${COLORS.accent}; background: #1e2215; }
-        @keyframes pulse { 0%,100%{opacity:1}50%{opacity:0.4} }
+        input[type=number]{background:#222;border:1px solid #2e2e2e;color:#f0f0f0;border-radius:8px;padding:8px 12px;font-size:14px;font-family:'DM Mono',monospace;width:100%;outline:none;}
+        input[type=number]:focus{border-color:#c8f55a;}
+        .upload-zone{border:2px dashed #2e2e2e;border-radius:16px;padding:32px;text-align:center;cursor:pointer;transition:all 0.2s;background:#1a1a1a;}
+        .upload-zone:hover,.upload-zone.drag{border-color:#c8f55a;background:#1e2215;}
+        @keyframes pulse{0%,100%{opacity:1}50%{opacity:0.4}}
+        @keyframes spin{to{transform:rotate(360deg)}}
       `}</style>
 
-      {apiKeyMissing && (
-        <div style={{ width: "100%", maxWidth: 480, background: "#2a1500", border: "1px solid #f97316", borderRadius: 10, padding: "12px 16px", marginBottom: 16, fontSize: 13, color: "#f97316", lineHeight: 1.6 }}>
-          ⚠️ <strong>API key not set.</strong> Open <code>index.html</code> in a text editor and replace <code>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</code> with your key from <a href="https://console.anthropic.com/" target="_blank" style={{ color: "#f97316" }}>console.anthropic.com</a>.
-        </div>
-      )}
-
-      <div style={{ width: "100%", maxWidth: 480, marginBottom: 24 }}>
-        <div style={{ display: "flex", alignItems: "baseline", justifyContent: "space-between", marginBottom: 12 }}>
-          <h1 style={{ margin: 0, fontSize: 22, fontWeight: 600, letterSpacing: -0.5 }}>
-            <span style={{ color: COLORS.accent }}>macro</span>lens
+      <div style={{ width:"100%", maxWidth:480, marginBottom:24 }}>
+        <div style={{ display:"flex", alignItems:"baseline", justifyContent:"space-between", marginBottom:12 }}>
+          <h1 style={{ margin:0, fontSize:22, fontWeight:600, letterSpacing:-0.5 }}>
+            <span style={{ color:COLORS.accent }}>macro</span>lens
           </h1>
-          <span style={{ color: COLORS.muted, fontSize: 12, fontFamily: "monospace" }}>
-            {new Date().toLocaleDateString("en-US", { weekday: "short", month: "short", day: "numeric" })}
-          </span>
+          <div style={{ display:"flex", alignItems:"center", gap:8 }}>
+            {syncing
+              ? <div style={{ width:8, height:8, borderRadius:"50%", border:"2px solid #c8f55a", borderTopColor:"transparent", animation:"spin 0.8s linear infinite" }} />
+              : <div style={{ width:8, height:8, borderRadius:"50%", background:"#4ade80" }} title="Synced" />}
+            <span style={{ color:COLORS.muted, fontSize:12, fontFamily:"monospace" }}>
+              {new Date().toLocaleDateString("en-US",{weekday:"short",month:"short",day:"numeric"})}
+            </span>
+          </div>
         </div>
-        <div style={{ display: "flex", gap: 4, background: COLORS.surface, borderRadius: 10, padding: 4, border: `1px solid ${COLORS.border}` }}>
-          {["today", "history", "goals"].map(v => (
-            <button key={v} style={tabStyle(v)} onClick={() => setView(v)}>{v.charAt(0).toUpperCase() + v.slice(1)}</button>
-          ))}
+        <div style={{ display:"flex", gap:4, background:COLORS.surface, borderRadius:10, padding:4, border:`1px solid ${COLORS.border}` }}>
+          {["today","history","goals"].map(v => <button key={v} style={tabStyle(v)} onClick={()=>setView(v)}>{v.charAt(0).toUpperCase()+v.slice(1)}</button>)}
         </div>
       </div>
 
-      <div style={{ width: "100%", maxWidth: 480 }}>
+      <div style={{ width:"100%", maxWidth:480 }}>
 
-        {/* TODAY */}
-        {view === "today" && (<>
-          <div style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 16, padding: 20, marginBottom: 16 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 20, marginBottom: 16 }}>
-              <div style={{ position: "relative", width: 80, height: 80, flexShrink: 0 }}>
-                <svg width="80" height="80" style={{ transform: "rotate(-90deg)" }}>
+        {view==="today" && (<>
+          <div style={{ background:COLORS.surface, border:`1px solid ${COLORS.border}`, borderRadius:16, padding:20, marginBottom:16 }}>
+            <div style={{ display:"flex", alignItems:"center", gap:20, marginBottom:16 }}>
+              <div style={{ position:"relative", width:80, height:80, flexShrink:0 }}>
+                <svg width="80" height="80" style={{ transform:"rotate(-90deg)" }}>
                   <circle cx="40" cy="40" r="32" fill="none" stroke={COLORS.border} strokeWidth="8" />
-                  <circle cx="40" cy="40" r="32" fill="none" stroke={totals.calories > goals.calories ? "#ef4444" : COLORS.accent} strokeWidth="8"
-                    strokeDasharray={`${calPct * 2.01} 201`} strokeLinecap="round"
-                    style={{ transition: "stroke-dasharray 0.6s" }} />
+                  <circle cx="40" cy="40" r="32" fill="none" stroke={totals.calories>goals.calories?"#ef4444":COLORS.accent} strokeWidth="8"
+                    strokeDasharray={`${calPct*2.01} 201`} strokeLinecap="round" style={{transition:"stroke-dasharray 0.6s"}} />
                 </svg>
-                <div style={{ position: "absolute", inset: 0, display: "flex", flexDirection: "column", alignItems: "center", justifyContent: "center" }}>
-                  <span style={{ fontSize: 14, fontWeight: 700, fontFamily: "DM Mono", color: totals.calories > goals.calories ? "#ef4444" : COLORS.accent }}>{calPct}%</span>
+                <div style={{ position:"absolute", inset:0, display:"flex", alignItems:"center", justifyContent:"center" }}>
+                  <span style={{ fontSize:14, fontWeight:700, fontFamily:"DM Mono", color:totals.calories>goals.calories?"#ef4444":COLORS.accent }}>{calPct}%</span>
                 </div>
               </div>
-              <div style={{ flex: 1 }}>
-                <div style={{ fontSize: 28, fontWeight: 600, fontFamily: "'DM Mono'", color: COLORS.text, lineHeight: 1 }}>{totals.calories}</div>
-                <div style={{ color: COLORS.muted, fontSize: 13 }}>of {goals.calories} kcal</div>
-                <div style={{ color: COLORS.muted, fontSize: 12, marginTop: 4 }}>{Math.max(0, goals.calories - totals.calories)} remaining</div>
+              <div style={{ flex:1 }}>
+                <div style={{ fontSize:28, fontWeight:600, fontFamily:"'DM Mono'", lineHeight:1 }}>{totals.calories}</div>
+                <div style={{ color:COLORS.muted, fontSize:13 }}>of {goals.calories} kcal</div>
+                <div style={{ color:COLORS.muted, fontSize:12, marginTop:4 }}>{Math.max(0,goals.calories-totals.calories)} remaining</div>
               </div>
             </div>
             <MacroBar label="Protein" value={totals.protein} goal={goals.protein} color={COLORS.protein} />
@@ -272,131 +283,127 @@ function App() {
             <MacroBar label="Fat" value={totals.fat} goal={goals.fat} color={COLORS.fat} />
           </div>
 
-          <div className={`upload-zone${dragging ? " drag" : ""}`}
-            onClick={() => fileRef.current?.click()}
-            onDragOver={e => { e.preventDefault(); setDragging(true); }}
-            onDragLeave={() => setDragging(false)}
-            onDrop={e => { e.preventDefault(); setDragging(false); handleFiles(e.dataTransfer.files); }}
-            style={{ marginBottom: 16 }}>
-            <input ref={fileRef} type="file" accept="image/*" capture="environment" style={{ display: "none" }} onChange={e => handleFiles(e.target.files)} />
+          <div className={`upload-zone${dragging?" drag":""}`}
+            onClick={()=>fileRef.current?.click()}
+            onDragOver={e=>{e.preventDefault();setDragging(true);}}
+            onDragLeave={()=>setDragging(false)}
+            onDrop={e=>{e.preventDefault();setDragging(false);handleFiles(e.dataTransfer.files);}}
+            style={{ marginBottom:16 }}>
+            <input ref={fileRef} type="file" accept="image/*" capture="environment" style={{display:"none"}} onChange={e=>handleFiles(e.target.files)} />
             {loading ? (
-              <div style={{ animation: "pulse 1.5s infinite" }}>
-                <div style={{ fontSize: 28, marginBottom: 8 }}>🔬</div>
-                <div style={{ color: COLORS.accent, fontSize: 14, fontWeight: 500 }}>Analyzing your food…</div>
+              <div style={{animation:"pulse 1.5s infinite"}}>
+                <div style={{fontSize:28,marginBottom:8}}>🔬</div>
+                <div style={{color:COLORS.accent,fontSize:14,fontWeight:500}}>Analyzing your food…</div>
               </div>
             ) : (
               <div>
-                <div style={{ fontSize: 28, marginBottom: 8 }}>📸</div>
-                <div style={{ color: COLORS.text, fontSize: 14, fontWeight: 500, marginBottom: 4 }}>Drop a food photo here</div>
-                <div style={{ color: COLORS.muted, fontSize: 12 }}>or tap to upload / take photo</div>
+                <div style={{fontSize:28,marginBottom:8}}>📸</div>
+                <div style={{color:COLORS.text,fontSize:14,fontWeight:500,marginBottom:4}}>Drop a food photo here</div>
+                <div style={{color:COLORS.muted,fontSize:12}}>or tap to upload / take photo</div>
               </div>
             )}
           </div>
 
-          {error && <div style={{ color: "#ef4444", fontSize: 13, marginBottom: 12, textAlign: "center" }}>{error}</div>}
+          {error && <div style={{color:"#ef4444",fontSize:13,marginBottom:12,textAlign:"center"}}>{error}</div>}
 
           {todayLog.length > 0 && (
-            <div style={{ marginBottom: 16 }}>
-              <div style={{ color: COLORS.muted, fontSize: 11, fontFamily: "monospace", letterSpacing: 1, marginBottom: 10 }}>TODAY'S LOG</div>
-              {[...todayLog].reverse().map(item => <FoodCard key={item.id} item={item} onDelete={() => deleteEntry(item.id)} />)}
+            <div style={{marginBottom:16}}>
+              <div style={{color:COLORS.muted,fontSize:11,fontFamily:"monospace",letterSpacing:1,marginBottom:10}}>TODAY'S LOG</div>
+              {[...todayLog].reverse().map(item => <FoodCard key={item.id} item={item} onDelete={()=>deleteEntry(item.id)} />)}
             </div>
           )}
 
           {todayLog.length > 0 && (
             <button disabled={loading} onClick={generateDaySummary}
-              style={{ width: "100%", background: COLORS.accent, color: "#000", border: "none", borderRadius: 10, padding: "11px 22px", fontSize: 14, fontWeight: 600, fontFamily: "'DM Sans'", cursor: loading ? "not-allowed" : "pointer", opacity: loading ? 0.5 : 1, marginBottom: 16 }}>
-              {loading ? "Generating…" : "✦ End of Day Summary"}
+              style={{width:"100%",background:COLORS.accent,color:"#000",border:"none",borderRadius:10,padding:"11px 22px",fontSize:14,fontWeight:600,fontFamily:"'DM Sans'",cursor:loading?"not-allowed":"pointer",opacity:loading?0.5:1,marginBottom:16}}>
+              {loading?"Generating…":"✦ End of Day Summary"}
             </button>
           )}
 
           {summary && (
-            <div style={{ background: "#1a2011", border: `1px solid ${COLORS.accentDim}`, borderRadius: 12, padding: 16, marginBottom: 16 }}>
-              <div style={{ color: COLORS.accent, fontSize: 11, fontFamily: "monospace", letterSpacing: 1, marginBottom: 8 }}>TODAY'S REVIEW</div>
-              <div style={{ color: COLORS.text, fontSize: 14, lineHeight: 1.7 }}>{summary}</div>
+            <div style={{background:"#1a2011",border:`1px solid ${COLORS.accentDim}`,borderRadius:12,padding:16,marginBottom:16}}>
+              <div style={{color:COLORS.accent,fontSize:11,fontFamily:"monospace",letterSpacing:1,marginBottom:8}}>TODAY'S REVIEW</div>
+              <div style={{color:COLORS.text,fontSize:14,lineHeight:1.7}}>{summary}</div>
             </div>
           )}
 
-          {todayLog.length === 0 && !loading && (
-            <div style={{ textAlign: "center", color: COLORS.muted, fontSize: 13, padding: "20px 0" }}>Upload your first meal photo to start tracking</div>
+          {todayLog.length===0 && !loading && (
+            <div style={{textAlign:"center",color:COLORS.muted,fontSize:13,padding:"20px 0"}}>Upload your first meal photo to start tracking</div>
           )}
         </>)}
 
-        {/* HISTORY */}
-        {view === "history" && (<>
+        {view==="history" && (<>
           {averages && (
-            <div style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 16, padding: 20, marginBottom: 16 }}>
-              <div style={{ color: COLORS.muted, fontSize: 11, fontFamily: "monospace", letterSpacing: 1, marginBottom: 12 }}>AVERAGES — {historyDays.length} DAYS</div>
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
-                {[{ label: "Calories", val: averages.calories, unit: "kcal", color: COLORS.accent, goal: goals.calories },
-                  { label: "Protein", val: averages.protein, unit: "g", color: COLORS.protein, goal: goals.protein },
-                  { label: "Carbs", val: averages.carbs, unit: "g", color: COLORS.carbs, goal: goals.carbs },
-                  { label: "Fat", val: averages.fat, unit: "g", color: COLORS.fat, goal: goals.fat }].map(m => (
-                  <div key={m.label} style={{ background: COLORS.card, borderRadius: 10, padding: "12px 14px" }}>
-                    <div style={{ color: COLORS.muted, fontSize: 11, marginBottom: 4 }}>{m.label}</div>
-                    <div style={{ color: m.color, fontSize: 20, fontFamily: "DM Mono", fontWeight: 500 }}>{m.val}<span style={{ fontSize: 12, color: COLORS.muted }}> {m.unit}</span></div>
-                    <div style={{ color: COLORS.muted, fontSize: 10, marginTop: 2 }}>goal: {m.goal}{m.unit}</div>
+            <div style={{background:COLORS.surface,border:`1px solid ${COLORS.border}`,borderRadius:16,padding:20,marginBottom:16}}>
+              <div style={{color:COLORS.muted,fontSize:11,fontFamily:"monospace",letterSpacing:1,marginBottom:12}}>AVERAGES — {historyDays.length} DAYS</div>
+              <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:10}}>
+                {[{label:"Calories",val:averages.calories,unit:"kcal",color:COLORS.accent,goal:goals.calories},
+                  {label:"Protein",val:averages.protein,unit:"g",color:COLORS.protein,goal:goals.protein},
+                  {label:"Carbs",val:averages.carbs,unit:"g",color:COLORS.carbs,goal:goals.carbs},
+                  {label:"Fat",val:averages.fat,unit:"g",color:COLORS.fat,goal:goals.fat}].map(m=>(
+                  <div key={m.label} style={{background:COLORS.card,borderRadius:10,padding:"12px 14px"}}>
+                    <div style={{color:COLORS.muted,fontSize:11,marginBottom:4}}>{m.label}</div>
+                    <div style={{color:m.color,fontSize:20,fontFamily:"DM Mono",fontWeight:500}}>{m.val}<span style={{fontSize:12,color:COLORS.muted}}> {m.unit}</span></div>
+                    <div style={{color:COLORS.muted,fontSize:10,marginTop:2}}>goal: {m.goal}{m.unit}</div>
                   </div>
                 ))}
               </div>
             </div>
           )}
-          {historyDays.length === 0 && <div style={{ textAlign: "center", color: COLORS.muted, fontSize: 13, padding: "40px 0" }}>No history yet. Past days appear here automatically.</div>}
-          {[...historyDays].reverse().map(([key, log]) => {
-            const dt = log.reduce((a,i) => ({ calories: a.calories+i.calories, protein: a.protein+i.protein, carbs: a.carbs+i.carbs, fat: a.fat+i.fat }), { calories:0, protein:0, carbs:0, fat:0 });
-            const p = Math.min(100, Math.round((dt.calories / goals.calories) * 100));
+          {historyDays.length===0 && <div style={{textAlign:"center",color:COLORS.muted,fontSize:13,padding:"40px 0"}}>No history yet. Past days appear here automatically.</div>}
+          {[...historyDays].reverse().map(([key,log])=>{
+            const dt=log.reduce((a,i)=>({calories:a.calories+i.calories,protein:a.protein+i.protein,carbs:a.carbs+i.carbs,fat:a.fat+i.fat}),{calories:0,protein:0,carbs:0,fat:0});
+            const p=Math.min(100,Math.round((dt.calories/goals.calories)*100));
             return (
-              <div key={key} style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 12, padding: 14, marginBottom: 10 }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
-                  <span style={{ fontSize: 14, fontWeight: 500 }}>{getDateLabel(key)}</span>
-                  <span style={{ color: dt.calories > goals.calories ? "#ef4444" : COLORS.accent, fontFamily: "DM Mono", fontSize: 13 }}>{dt.calories} kcal</span>
+              <div key={key} style={{background:COLORS.surface,border:`1px solid ${COLORS.border}`,borderRadius:12,padding:14,marginBottom:10}}>
+                <div style={{display:"flex",justifyContent:"space-between",alignItems:"center",marginBottom:8}}>
+                  <span style={{fontSize:14,fontWeight:500}}>{getDateLabel(key)}</span>
+                  <span style={{color:dt.calories>goals.calories?"#ef4444":COLORS.accent,fontFamily:"DM Mono",fontSize:13}}>{dt.calories} kcal</span>
                 </div>
-                <div style={{ height: 4, background: COLORS.border, borderRadius: 2, overflow: "hidden", marginBottom: 8 }}>
-                  <div style={{ width: `${p}%`, height: "100%", background: dt.calories > goals.calories ? "#ef4444" : COLORS.accent, borderRadius: 2 }} />
+                <div style={{height:4,background:COLORS.border,borderRadius:2,overflow:"hidden",marginBottom:8}}>
+                  <div style={{width:`${p}%`,height:"100%",background:dt.calories>goals.calories?"#ef4444":COLORS.accent,borderRadius:2}} />
                 </div>
-                <div style={{ display: "flex", gap: 12 }}>
-                  <span style={{ color: COLORS.protein, fontSize: 11, fontFamily: "monospace" }}>P {dt.protein}g</span>
-                  <span style={{ color: COLORS.carbs, fontSize: 11, fontFamily: "monospace" }}>C {dt.carbs}g</span>
-                  <span style={{ color: COLORS.fat, fontSize: 11, fontFamily: "monospace" }}>F {dt.fat}g</span>
-                  <span style={{ color: COLORS.muted, fontSize: 11 }}>{log.length} meals</span>
+                <div style={{display:"flex",gap:12}}>
+                  <span style={{color:COLORS.protein,fontSize:11,fontFamily:"monospace"}}>P {dt.protein}g</span>
+                  <span style={{color:COLORS.carbs,fontSize:11,fontFamily:"monospace"}}>C {dt.carbs}g</span>
+                  <span style={{color:COLORS.fat,fontSize:11,fontFamily:"monospace"}}>F {dt.fat}g</span>
+                  <span style={{color:COLORS.muted,fontSize:11}}>{log.length} meals</span>
                 </div>
               </div>
             );
           })}
         </>)}
 
-        {/* GOALS */}
-        {view === "goals" && (<>
-          <div style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 16, padding: 20, marginBottom: 16 }}>
-            <div style={{ color: COLORS.muted, fontSize: 11, fontFamily: "monospace", letterSpacing: 1, marginBottom: 16 }}>DAILY GOALS</div>
+        {view==="goals" && (<>
+          <div style={{background:COLORS.surface,border:`1px solid ${COLORS.border}`,borderRadius:16,padding:20,marginBottom:16}}>
+            <div style={{color:COLORS.muted,fontSize:11,fontFamily:"monospace",letterSpacing:1,marginBottom:16}}>DAILY GOALS</div>
             {editGoals ? (<>
-              {[{ key: "calories", label: "Calories", unit: "kcal" }, { key: "protein", label: "Protein", unit: "g" }, { key: "carbs", label: "Carbs", unit: "g" }, { key: "fat", label: "Fat", unit: "g" }].map(({ key, label, unit }) => (
-                <div key={key} style={{ marginBottom: 14 }}>
-                  <label style={{ display: "block", color: COLORS.muted, fontSize: 12, marginBottom: 6, fontFamily: "monospace" }}>{label.toUpperCase()} ({unit})</label>
-                  <input type="number" value={editGoals[key]} onChange={e => setEditGoals(g => ({ ...g, [key]: Number(e.target.value) }))} />
+              {[{key:"calories",label:"Calories",unit:"kcal"},{key:"protein",label:"Protein",unit:"g"},{key:"carbs",label:"Carbs",unit:"g"},{key:"fat",label:"Fat",unit:"g"}].map(({key,label,unit})=>(
+                <div key={key} style={{marginBottom:14}}>
+                  <label style={{display:"block",color:COLORS.muted,fontSize:12,marginBottom:6,fontFamily:"monospace"}}>{label.toUpperCase()} ({unit})</label>
+                  <input type="number" value={editGoals[key]} onChange={e=>setEditGoals(g=>({...g,[key]:Number(e.target.value)}))} />
                 </div>
               ))}
-              <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
-                <button style={{ flex: 1, background: COLORS.accent, color: "#000", border: "none", borderRadius: 10, padding: "10px", fontSize: 14, fontWeight: 600, cursor: "pointer" }}
-                  onClick={() => { setGoals(editGoals); storage.set("goals", editGoals); setEditGoals(null); }}>Save Goals</button>
-                <button style={{ background: "none", border: `1px solid ${COLORS.border}`, color: COLORS.text, borderRadius: 10, padding: "10px 18px", fontSize: 13, cursor: "pointer" }}
-                  onClick={() => setEditGoals(null)}>Cancel</button>
+              <div style={{display:"flex",gap:8,marginTop:8}}>
+                <button style={{flex:1,background:COLORS.accent,color:"#000",border:"none",borderRadius:10,padding:"10px",fontSize:14,fontWeight:600,cursor:"pointer"}} onClick={()=>saveGoals(editGoals)}>Save Goals</button>
+                <button style={{background:"none",border:`1px solid ${COLORS.border}`,color:COLORS.text,borderRadius:10,padding:"10px 18px",fontSize:13,cursor:"pointer"}} onClick={()=>setEditGoals(null)}>Cancel</button>
               </div>
             </>) : (<>
-              {[{ label: "Calories", value: goals.calories, unit: "kcal", color: COLORS.accent }, { label: "Protein", value: goals.protein, unit: "g", color: COLORS.protein }, { label: "Carbs", value: goals.carbs, unit: "g", color: COLORS.carbs }, { label: "Fat", value: goals.fat, unit: "g", color: COLORS.fat }].map(m => (
-                <div key={m.label} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "10px 0", borderBottom: `1px solid ${COLORS.border}` }}>
-                  <span style={{ color: COLORS.muted, fontSize: 13 }}>{m.label}</span>
-                  <span style={{ color: m.color, fontFamily: "DM Mono", fontSize: 16, fontWeight: 500 }}>{m.value} <span style={{ fontSize: 12, color: COLORS.muted }}>{m.unit}</span></span>
+              {[{label:"Calories",value:goals.calories,unit:"kcal",color:COLORS.accent},{label:"Protein",value:goals.protein,unit:"g",color:COLORS.protein},{label:"Carbs",value:goals.carbs,unit:"g",color:COLORS.carbs},{label:"Fat",value:goals.fat,unit:"g",color:COLORS.fat}].map(m=>(
+                <div key={m.label} style={{display:"flex",justifyContent:"space-between",alignItems:"center",padding:"10px 0",borderBottom:`1px solid ${COLORS.border}`}}>
+                  <span style={{color:COLORS.muted,fontSize:13}}>{m.label}</span>
+                  <span style={{color:m.color,fontFamily:"DM Mono",fontSize:16,fontWeight:500}}>{m.value} <span style={{fontSize:12,color:COLORS.muted}}>{m.unit}</span></span>
                 </div>
               ))}
-              <button style={{ width: "100%", background: COLORS.accent, color: "#000", border: "none", borderRadius: 10, padding: "11px", fontSize: 14, fontWeight: 600, cursor: "pointer", marginTop: 16 }}
-                onClick={() => setEditGoals({ ...goals })}>Edit Goals</button>
+              <button style={{width:"100%",background:COLORS.accent,color:"#000",border:"none",borderRadius:10,padding:"11px",fontSize:14,fontWeight:600,cursor:"pointer",marginTop:16}} onClick={()=>setEditGoals({...goals})}>Edit Goals</button>
             </>)}
           </div>
-          <div style={{ background: COLORS.surface, border: `1px solid ${COLORS.border}`, borderRadius: 12, padding: 16 }}>
-            <div style={{ color: COLORS.muted, fontSize: 12, lineHeight: 1.8 }}>
-              📸 <strong style={{ color: COLORS.text }}>How it works:</strong> Upload a photo of your meal and AI estimates the calories and macros.<br />
-              💾 <strong style={{ color: COLORS.text }}>Storage:</strong> All data is saved locally in your browser. It stays on your device.<br />
-              🎯 <strong style={{ color: COLORS.text }}>Accuracy:</strong> Estimates are typically ±15–20%. Better photos = better estimates.
+          <div style={{background:COLORS.surface,border:`1px solid ${COLORS.border}`,borderRadius:12,padding:16}}>
+            <div style={{color:COLORS.muted,fontSize:12,lineHeight:1.9}}>
+              📸 <strong style={{color:COLORS.text}}>Photo analysis:</strong> Upload a meal photo and AI estimates calories + macros.<br/>
+              ☁️ <strong style={{color:COLORS.text}}>Cloud sync:</strong> Data syncs instantly across all your devices.<br/>
+              🔑 <strong style={{color:COLORS.text}}>Your device ID:</strong> <span style={{fontFamily:"monospace",fontSize:10,wordBreak:"break-all"}}>{window.USER_ID}</span><br/>
+              🎯 <strong style={{color:COLORS.text}}>Accuracy:</strong> Estimates are typically ±15–20%.
             </div>
           </div>
         </>)}
